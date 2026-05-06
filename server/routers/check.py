@@ -146,6 +146,23 @@ async def run_checks(
             # records what the client provides via headers and lets V2 use
             # them for Mathlib-side clustering of related call sites.
             wall_ms = (time.monotonic() - t_start) * 1000.0
+            # V1-A1 fix: regime-specific `untracked_ms` semantics so downstream
+            # consumers (V2 PMI, etc.) can distinguish "we did not measure"
+            # from "we measured zero overhead".
+            #
+            #   cache_hit                    -> None (never instrumented)
+            #   profiler ran, emitted nothing -> wall_ms (parse failed)
+            #   profiler emitted phases       -> wall_ms - sum(phase_ms.values())
+            #
+            # Floored at 0.0 because exclusive self-times can sum slightly
+            # over wall_ms due to profiler clocking imprecision.
+            untracked_ms: float | None
+            if cache_hit:
+                untracked_ms = None
+            elif not phase_ms:
+                untracked_ms = wall_ms
+            else:
+                untracked_ms = max(0.0, wall_ms - sum(phase_ms.values()))
             event_log.emit(
                 {
                     "ts": time.time(),
@@ -167,6 +184,7 @@ async def run_checks(
                     "cache_hit": cache_hit,
                     "cache_layer": cache_layer,
                     "phase_ms": phase_ms or {},
+                    "untracked_ms": untracked_ms,
                 }
             )
 
