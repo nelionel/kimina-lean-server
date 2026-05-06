@@ -24,51 +24,75 @@ from ..split import split_snippet
 # V1 Component A: profiler instrumentation injected per-snippet.
 #
 # Two `set_option ... in` clauses scope to the next single block. We inject
-# them immediately *before* the first `theorem|lemma|example|def` token so
-# that prelude lines (`set_option maxHeartbeats ...`, `open ...`, etc.) still
-# apply globally and only the theorem itself is profiled. If body has multiple
-# top-level decls, only the FIRST theorem-like decl gets instrumented; later
-# ones are unprofiled. Acceptable for V1; document in handoff.
+# them immediately *before* every top-level theorem-shaped decl so each one
+# gets its own profiler scope. The V1-A2 fix replaced first-only injection
+# (`_DECL_START_RE.search` returning the first match) with wrap-each-decl,
+# right-to-left, plus a broadened keyword/modifier/attribute regex.
 _PROFILER_PREFIX = (
     "set_option trace.profiler true in\n"
     "set_option profiler.threshold 1 in\n"
 )
 _PROFILER_PREFIX_LINES = _PROFILER_PREFIX.count("\n")
 
-# Match the start-of-line keyword that begins a profilable declaration.
-# Used to slip `_PROFILER_PREFIX` *just before* the first such decl so that
-# prelude `set_option`s still apply globally. We anchor on `^` (line start
-# under MULTILINE) and only allow per-line indentation (spaces/tabs, no
-# newlines) so the match starts at the keyword line itself.
+# Decl-start regex (V1-A2 broadening). The match must:
+#   * begin at a line start (anchored on `^` under MULTILINE);
+#   * allow per-line indentation (spaces/tabs only);
+#   * accept zero or more single-line `@[...]` attribute prefixes followed by
+#     optional whitespace/newline before the modifier;
+#   * accept zero or more modifier words (`private`, `protected`,
+#     `noncomputable`, `partial`) in any order, each followed by whitespace;
+#   * end at one of the keywords that introduces a profilable declaration:
+#     `theorem | lemma | example | def | abbrev | instance | opaque`.
+#
+# Notes on coverage gaps that round-2 review flagged:
+#   * `private theorem`, `noncomputable theorem`, `protected lemma`,
+#     `noncomputable abbrev`, `partial def`, `abbrev`, `instance`, `opaque` —
+#     all now matched via _DECL_KEYWORDS + _DECL_MODIFIERS.
+#   * Single-line `@[simp] theorem` prefixes — now matched via
+#     _DECL_ATTR_PREFIX (allows the attribute, optional `\n`, more spaces).
+# Future gaps (not blocking V1):
+#   * `mutual` blocks; `class`, `structure`, `inductive` — these are not
+#     "theorem-like" decl forms and not in scope for V1's profiler.
+_DECL_KEYWORDS = r"(?:theorem|lemma|example|def|abbrev|instance|opaque)"
+_DECL_MODIFIERS = r"(?:noncomputable\s+|private\s+|protected\s+|partial\s+)*"
+_DECL_ATTR_PREFIX = r"(?:@\[[^\]]*\]\s*\n?\s*)*"
 _DECL_START_RE = re.compile(
-    r"(?m)^[ \t]*(?:theorem|lemma|example|def|noncomputable\s+def|protected\s+theorem|protected\s+def)\b"
+    rf"(?m)^[ \t]*{_DECL_ATTR_PREFIX}{_DECL_MODIFIERS}{_DECL_KEYWORDS}\b"
 )
 
 
 def _instrument_body(body: str) -> tuple[str, int]:
-    """Insert the profiler `set_option ... in` prefix immediately before the
-    first theorem-shaped declaration in `body`.
+    """Insert `_PROFILER_PREFIX` immediately before EVERY top-level decl
+    matched by `_DECL_START_RE`.
 
     Returns:
       (instrumented_body, line_shift) where `line_shift` is the number of
-      additional lines prepended (always `_PROFILER_PREFIX_LINES` when a decl
-      was found, else 0). The shift is used to renormalize message positions
-      back into user-visible coordinates.
+      profiler-prefix lines inserted *before the first decl in body*. This
+      is what callers use to renormalize positions in the snippet's
+      pre-first-decl region (which exclusively contains preludes like
+      `set_option maxHeartbeats ...` whose error positions need adjusting
+      by the same offset). Per-decl shifts further down the body are
+      cosmetic-only and currently absorbed by `_apply_header_offset` only
+      to the extent of the first decl's shift; messages that originate
+      *after* later wrappers will be a few lines high. Acceptable for V1;
+      a per-message correction is V2 work.
 
-    If no decl is found (e.g. `#check ...`-only snippet), we fall back to
-    prepending the prefix at the top of body so the cache key remains
-    unchanged shape and the first computation still gets profiled. Worst case:
-    prelude `set_option maxHeartbeats` consumes the `in` and the rest is
-    unprofiled — same as if we had naïvely prepended.
+    If no decl is found (e.g. a snippet with only `#check ...` or empty
+    body), prepend the prefix at the top so the first elaborated command
+    still gets profiled.
     """
-    m = _DECL_START_RE.search(body)
-    if m is None:
+    matches = list(_DECL_START_RE.finditer(body))
+    if not matches:
         return _PROFILER_PREFIX + body, _PROFILER_PREFIX_LINES
-    insert_at = m.start()
-    return (
-        body[:insert_at] + _PROFILER_PREFIX + body[insert_at:],
-        _PROFILER_PREFIX_LINES,
-    )
+    # Right-to-left wrap: insertion at later positions does not shift the
+    # offsets of earlier (yet-unprocessed) matches.
+    out = body
+    for m in reversed(matches):
+        insert_at = m.start()
+        out = out[:insert_at] + _PROFILER_PREFIX + out[insert_at:]
+    # Line shift reported to callers is the prefix that lands above the
+    # first decl — they use this for top-of-body message positions.
+    return out, _PROFILER_PREFIX_LINES
 
 router = APIRouter()
 
