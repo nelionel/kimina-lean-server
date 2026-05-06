@@ -14,6 +14,7 @@ from .manager import Manager
 from .routers.backward import router as backward_router
 from .routers.check import router as check_router
 from .routers.health import router as health_router
+from .routers.trace import router as trace_router
 from .settings import Environment, Settings
 
 
@@ -97,6 +98,10 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(
         backward_router,
         tags=["backward"],
+    )
+    app.include_router(
+        trace_router,
+        tags=["trace"],
     )
     return app
 
