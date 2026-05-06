@@ -95,18 +95,33 @@ def _self_times(nodes: list[dict[str, Any]]) -> list[tuple[str, float]]:
 
 
 def _pick_richest_tree(message_data_blocks: Iterable[str]) -> list[dict[str, Any]]:
-    """Pick the message whose flattened tree has the most nodes.
+    """Pick the message whose flattened tree represents the most real work.
 
-    This deduplicates Lean's profiler echoing the same wall under multiple
-    `set_option ... in` wrappers — wrapper trees have a single node, the
-    real-work tree has many. If two trees tie (same node count) we take the
-    first one, which is typically the inner / actual theorem tree.
+    Original heuristic was "most nodes". V1 N2 fix: rank by the depth-0
+    node's clocked total time first (i.e., the tree's wall-time root),
+    falling back to node count as a tiebreak. This protects against a
+    pathological wrapper tree that happens to have many trivial inner nodes
+    out-voting a small but expensive real-work tree.
+
+    If a tree has no depth-0 root (malformed input), it scores 0.0 on the
+    primary key and is ranked solely by node count — graceful degradation.
     """
+    def _score(nodes: list[dict[str, Any]]) -> tuple[float, int]:
+        if not nodes:
+            return (0.0, 0)
+        # Depth-0 root sec is the tree's total clocked time. There may be
+        # multiple depth-0 entries (sibling roots) — sum them.
+        root_sec = sum(n["sec"] for n in nodes if n.get("depth") == 0)
+        return (root_sec, len(nodes))
+
     best: list[dict[str, Any]] = []
+    best_score: tuple[float, int] = (0.0, 0)
     for data in message_data_blocks:
         nodes = _parse_tree_text(data)
-        if len(nodes) > len(best):
+        score = _score(nodes)
+        if score > best_score:
             best = nodes
+            best_score = score
     return best
 
 
@@ -214,3 +229,56 @@ def coarse_buckets(phase_ms: dict[str, float]) -> dict[str, float]:
         "synthInst_ms": _bucket_sum(phase_ms, _SYNTHINST_PHASES),
         "kernel_ms": _bucket_sum(phase_ms, _KERNEL_PHASES),
     }
+
+
+# ---------------------------------------------------------------------------
+# Unit tests (V1 N2). Run with `pytest server/profiler_parser.py`.
+# ---------------------------------------------------------------------------
+
+
+def test_pick_richest_tree_prefers_higher_root_time() -> None:
+    """Adversarial picker test: a 4-node 100ms wrapper tree must NOT win
+    over a 2-node 5000ms real-work tree. Pre-N2 the 4-node tree wins by
+    node count and the parser silently undercounts."""
+    wrapper_tree = (
+        "[Elab.command] [0.100] dummy\n"
+        "  [Elab.step] [0.030] a\n"
+        "  [Elab.step] [0.030] b\n"
+        "  [Elab.step] [0.030] c\n"
+    )
+    real_tree = (
+        "[Elab.command] [5.000] real_theorem\n"
+        "  [Meta.synthInstance] [4.500] hard\n"
+    )
+    picked = _pick_richest_tree([wrapper_tree, real_tree])
+    assert picked, "expected non-empty tree"
+    assert picked[0]["sec"] == 5.0, (
+        f"expected real-work tree (root=5.0s) to win, got root={picked[0]['sec']}s"
+    )
+    # Reverse order to confirm the tiebreak path doesn't accidentally regress.
+    picked2 = _pick_richest_tree([real_tree, wrapper_tree])
+    assert picked2[0]["sec"] == 5.0
+
+
+def test_pick_richest_tree_tiebreaks_on_node_count() -> None:
+    """Two trees with identical depth-0 root time -> node count breaks tie."""
+    a = "[Elab.command] [1.000] a\n  [Elab.step] [0.500] x\n"
+    b = (
+        "[Elab.command] [1.000] b\n"
+        "  [Elab.step] [0.300] x\n"
+        "  [Elab.step] [0.300] y\n"
+    )
+    picked = _pick_richest_tree([a, b])
+    assert picked, "expected a non-empty tree"
+    # Tree b has 3 nodes vs a's 2; same root_sec=1.0, so b wins.
+    assert len(picked) == 3
+
+
+def test_pick_richest_tree_handles_no_root() -> None:
+    """A tree with no depth-0 entry falls back to node-count ranking."""
+    no_root = "  [Elab.step] [0.010] orphan\n  [Elab.step] [0.010] orphan2\n"
+    has_root = "[Elab.command] [0.001] tiny\n"
+    picked = _pick_richest_tree([no_root, has_root])
+    # has_root has root_sec=0.001 > no_root's 0.0, so has_root wins.
+    assert len(picked) == 1
+    assert picked[0]["sec"] == 0.001
