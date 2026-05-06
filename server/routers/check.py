@@ -219,8 +219,16 @@ async def run_checks(
             header_line_count = split_result.header_line_count
 
             cache = get_cache()
+            # V1-N1 fix: include header_line_count in the cache key so two
+            # snippets with the same body but different blank-line padding
+            # don't collide (and client B doesn't see A's pre-shifted line
+            # numbers).
             cache_key = VerdictCache.make_key(
-                settings.lean_version, header, body, infotree_value
+                settings.lean_version,
+                header,
+                body,
+                infotree_value,
+                header_line_count=header_line_count,
             )
             thm_hash = theorem_signature_hash(body)
             cached_resp = cache.get(cache_key, snippet.id)

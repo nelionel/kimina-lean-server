@@ -218,3 +218,46 @@ async def test_instrument_body_does_not_change_cache_key(
     # Re-derive the original-body key and confirm it is stable across calls.
     key_orig_again = VerdictCache.make_key(settings.lean_version, "", body, "")
     assert key_orig == key_orig_again
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "client",
+    [{"max_repls": 1, "max_repl_uses": 5, "init_repls": {}, "database_url": None}],
+    indirect=True,
+)
+async def test_cache_key_distinguishes_header_line_count(
+    client: TestClient,
+) -> None:
+    """V1-N1: two snippets with the same `(toolchain, header, body, infotree)`
+    but different `header_line_count` must hash to DIFFERENT cache keys.
+
+    Defense: the `_apply_header_offset` step bakes the first requester's
+    header_line_count into the cached `pos` / `endPos`. Without the count
+    in the cache key, client B (different blank-line padding) would receive
+    client A's pre-shifted line numbers — wrong line offsets in B's editor.
+    """
+    from server.cache import VerdictCache
+    from server.settings import settings
+
+    body = _build_snippet(uuid4().hex)
+    header = "import Mathlib\n"
+
+    key_a = VerdictCache.make_key(
+        settings.lean_version, header, body, "", header_line_count=1
+    )
+    key_b = VerdictCache.make_key(
+        settings.lean_version, header, body, "", header_line_count=2
+    )
+    key_default = VerdictCache.make_key(settings.lean_version, header, body, "")
+
+    assert key_a != key_b, (
+        "cache keys must differ when header_line_count differs (N1 contract)"
+    )
+    # Default arg is 0; key_a (count=1) must still differ.
+    assert key_default != key_a
+    assert key_default != key_b
+    # Same header_line_count -> same key (idempotency).
+    assert key_a == VerdictCache.make_key(
+        settings.lean_version, header, body, "", header_line_count=1
+    )

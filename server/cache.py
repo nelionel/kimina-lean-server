@@ -73,9 +73,31 @@ class VerdictCache:
         self.skipped_uncacheable = 0
 
     @staticmethod
-    def make_key(toolchain: str, header: str, body: str, infotree: Optional[str]) -> str:
+    def make_key(
+        toolchain: str,
+        header: str,
+        body: str,
+        infotree: Optional[str],
+        header_line_count: int = 0,
+    ) -> str:
+        """V1-N1 fix: include `header_line_count` in the cache key.
+
+        Why: `_apply_header_offset` runs at `routers/check.py` *before*
+        `cache.put`, baking in the FIRST requester's `header_line_count`
+        into the cached `pos` / `endPos`. Two clients can produce
+        identical `(toolchain, header, body, infotree)` but different
+        `header_line_count` (one with a blank line between import and
+        body, one without — `split_snippet` strips blanks but counts them
+        in `header_line_count`). Including the count in the key prevents
+        client B from receiving client A's diagnostics with A's wrong line
+        offsets.
+
+        Hit-rate impact: in practice nearly all production requests have
+        `header_line_count = 1` (one `import Mathlib` line), so this
+        differentiates only the rare blank-padded variants. Acceptable.
+        """
         h = hashlib.sha256()
-        for part in (toolchain, header, body, infotree or ""):
+        for part in (toolchain, header, body, infotree or "", str(header_line_count)):
             h.update(part.encode("utf-8"))
             h.update(b"\x00")
         return h.hexdigest()
